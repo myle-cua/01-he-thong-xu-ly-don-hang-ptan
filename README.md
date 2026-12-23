@@ -2,6 +2,34 @@
 
 Kho lưu trữ nộp bài thực hành môn **Phát triển ứng dụng phân tán**.
 
+## Mô tả đề tài
+*Xây dựng một hệ thống xử lý đơn hàng theo kiến trúc phân tán. Người dùng có thể tạo đơn hàng và theo dõi trạng thái xử lý. Yêu cầu xử lý đơn hàng được đưa vào hàng đợi để Worker xử lý bất đồng bộ. Khi trạng thái đơn hàng thay đổi, hệ thống phát sự kiện và gửi thông báo thời gian thực đến client.
+Kiến trúc tối thiểu của hệ thống:
+Client -> Order API -> RabbitMQ -> Order Worker -> RabbitMQ -> Notification Service -> Client
+              |                        |
+              +------> Database <------+
+Các service phải chạy độc lập và giao tiếp với nhau qua các cơ chế phù hợp.
+
+*Chức năng chính
+Hệ thống cần thực hiện được các chức năng sau:
+Tạo đơn hàng mới từ client.
+Lưu thông tin đơn hàng và trạng thái hiện tại.
+Đưa yêu cầu xử lý đơn hàng vào RabbitMQ.
+Worker nhận và xử lý đơn hàng bất đồng bộ.
+Cập nhật trạng thái đơn hàng theo luồng tối thiểu:
+Pending -> Processing -> Completed
+                      -> Failed
+Phát sự kiện khi trạng thái đơn hàng thay đổi.
+Notification Service nhận sự kiện và gửi thông báo đến client bằng SignalR.
+Tra cứu danh sách, chi tiết và trạng thái đơn hàng.
+
+*API tối thiểu
+Hệ thống phải cung cấp tối thiểu các endpoint:
+POST /orders
+GET  /orders
+GET  /orders/{id}
+Dữ liệu đơn hàng tối thiểu gồm khách hàng, danh sách sản phẩm, số lượng và thời điểm tạo đơn.
+
 ## Mục tiêu và tư duy phân tán
 Hệ thống tách rời quá trình tiếp nhận đơn hàng khỏi xử lý nền bất đồng bộ và đẩy trạng thái thời gian thực tới client, tập trung giải quyết 3 bài toán cốt lõi:
 1. **Dual-Write / Tính nhất quán DB & Broker:** Sử dụng Transactional Outbox/Inbox của MassTransit với EF Core trên PostgreSQL để sự kiện chỉ được phát đi khi giao dịch cơ sở dữ liệu commit thành công.
