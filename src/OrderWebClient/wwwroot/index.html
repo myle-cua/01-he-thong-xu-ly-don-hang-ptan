@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hệ thống Xử lý Đơn hàng Phân tán</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-badge">ĐỀ TÀI 01</div>
+        <div>
+          <h1>Hệ thống Xử lý Đơn hàng &amp; Thông báo Phân tán</h1>
+          <p class="subtitle">ASP.NET Core Minimal API &bull; RabbitMQ &bull; Order Worker &bull; PostgreSQL &bull; SignalR Realtime</p>
+        </div>
+      </div>
+      <div class="status-pills">
+        <div id="apiStatusPill" class="pill pill-neutral">
+          <span class="dot"></span>
+          <span id="apiStatusText">Order API: Đang kiểm tra...</span>
+        </div>
+        <div id="signalrStatusPill" class="pill pill-neutral">
+          <span class="dot"></span>
+          <span id="signalrStatusText">SignalR: Đang kết nối...</span>
+        </div>
+      </div>
+    </header>
+
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <span class="kpi-label">Tổng đơn hàng</span>
+        <strong id="kpiTotal" class="kpi-value">0</strong>
+      </div>
+      <div class="kpi-card kpi-pending">
+        <span class="kpi-label">Pending (Chờ xử lý)</span>
+        <strong id="kpiPending" class="kpi-value">0</strong>
+      </div>
+      <div class="kpi-card kpi-processing">
+        <span class="kpi-label">Processing (Đang xử lý)</span>
+        <strong id="kpiProcessing" class="kpi-value">0</strong>
+      </div>
+      <div class="kpi-card kpi-completed">
+        <span class="kpi-label">Completed (Hoàn tất)</span>
+        <strong id="kpiCompleted" class="kpi-value">0</strong>
+      </div>
+      <div class="kpi-card kpi-failed">
+        <span class="kpi-label">Failed (Thất bại)</span>
+        <strong id="kpiFailed" class="kpi-value">0</strong>
+      </div>
+    </section>
+
+    <main class="main-grid">
+      <!-- Left: Create Order Form -->
+      <section class="card create-card">
+        <div class="card-header">
+          <h2>Tạo đơn hàng mới</h2>
+          <div class="preset-actions">
+            <button type="button" id="presetValidBtn" class="btn btn-ghost btn-sm">Mẫu hợp lệ</button>
+            <button type="button" id="presetFailBtn" class="btn btn-ghost btn-sm">Mẫu lỗi</button>
+          </div>
+        </div>
+
+        <form id="createOrderForm" class="order-form">
+          <div class="field-row">
+            <div class="field">
+              <label for="customerName">Khách hàng *</label>
+              <input id="customerName" type="text" required placeholder="VD: Nguyễn Văn An" value="Nguyễn Văn An" />
+            </div>
+            <div class="field">
+              <label for="customerEmail">Email</label>
+              <input id="customerEmail" type="email" placeholder="an.nguyen@example.com" />
+            </div>
+          </div>
+
+          <div class="items-section">
+            <div class="items-header">
+              <label>Danh sách sản phẩm &amp; số lượng *</label>
+              <button type="button" id="addItemBtn" class="btn btn-secondary btn-sm">+ Thêm sản phẩm</button>
+            </div>
+            <div id="itemsContainer" class="items-list"></div>
+          </div>
+
+          <div class="field">
+            <label for="orderNotes">Ghi chú đơn hàng</label>
+            <input id="orderNotes" type="text" placeholder="Giao giờ hành chính..." />
+          </div>
+
+          <label class="checkbox-field">
+            <input id="simulateFailure" type="checkbox" />
+            <span>Mô phỏng lỗi xử lý (<code>SimulateFailure = true</code>)</span>
+          </label>
+          <p class="helper-text">
+            Lưu ý: Worker tự động chuyển sang <strong>Failed</strong> nếu <code>SimulateFailure = true</code>, số lượng sản phẩm &gt; 100, hoặc tên sản phẩm chứa <code>fail</code> / <code>out-of-stock</code>.
+          </p>
+
+          <div id="formFeedback" class="form-feedback hidden"></div>
+
+          <button type="submit" id="submitOrderBtn" class="btn btn-primary btn-full">
+            Gửi đơn hàng (POST /orders)
+          </button>
+        </form>
+      </section>
+
+      <!-- Right: Order List & Lookup -->
+      <section class="card orders-card">
+        <div class="card-header">
+          <h2>Danh sách &amp; Tra cứu đơn hàng</h2>
+          <button type="button" id="refreshOrdersBtn" class="btn btn-secondary btn-sm">Làm mới (GET /orders)</button>
+        </div>
+
+        <div class="toolbar">
+          <div class="filter-chips" id="statusFilterChips">
+            <button type="button" class="chip active" data-status="">Tất cả</button>
+            <button type="button" class="chip" data-status="Pending">Pending</button>
+            <button type="button" class="chip" data-status="Processing">Processing</button>
+            <button type="button" class="chip" data-status="Completed">Completed</button>
+            <button type="button" class="chip" data-status="Failed">Failed</button>
+          </div>
+          <input id="searchInput" type="search" class="search-input" placeholder="Tìm mã đơn hoặc khách hàng..." />
+        </div>
+
+        <div class="table-wrap">
+          <table class="orders-table">
+            <thead>
+              <tr>
+                <th>Mã đơn</th>
+                <th>Khách hàng</th>
+                <th>Sản phẩm &amp; SL</th>
+                <th>Tổng tiền</th>
+                <th>Trạng thái</th>
+                <th>Thời điểm tạo</th>
+              </tr>
+            </thead>
+            <tbody id="ordersTableBody">
+              <tr>
+                <td colspan="6" class="empty-cell">Đang tải danh sách đơn hàng...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <section class="bottom-grid">
+      <!-- Detail & Timeline -->
+      <section class="card detail-card">
+        <div class="card-header">
+          <h2>Chi tiết đơn hàng (GET /orders/{id})</h2>
+          <button type="button" id="reloadDetailBtn" class="btn btn-ghost btn-sm" disabled>Tải lại chi tiết</button>
+        </div>
+        <div id="orderDetailContainer" class="detail-empty">
+          Chọn một đơn hàng trong bảng trên hoặc tạo đơn hàng mới để xem chi tiết sản phẩm và tiến trình xử lý realtime.
+        </div>
+      </section>
+
+      <!-- SignalR Realtime Feed -->
+      <section class="card feed-card">
+        <div class="card-header">
+          <h2>Luồng thông báo SignalR Realtime</h2>
+          <button type="button" id="clearFeedBtn" class="btn btn-ghost btn-sm">Xóa log</button>
+        </div>
+        <div id="signalrFeed" class="feed-list">
+          <div class="feed-empty">Chưa có sự kiện trạng thái mới. Tạo đơn hàng để quan sát luồng Pending &rarr; Processing &rarr; Completed/Failed.</div>
+        </div>
+      </section>
+    </section>
+  </div>
+
+  <div id="toastContainer" class="toast-container"></div>
+
+  <script src="/lib/signalr/signalr.min.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
