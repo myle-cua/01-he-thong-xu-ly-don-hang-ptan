@@ -1,0 +1,135 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: order-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-order_system}
+      POSTGRES_USER: ${POSTGRES_USER:-order_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-order_password_123}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-order_user} -d ${POSTGRES_DB:-order_system}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - order-network
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    container_name: order-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-order_mq}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-order_mq_password_123}
+    ports:
+      - "${RABBITMQ_PORT:-5672}:5672"
+      - "${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    networks:
+      - order-network
+    restart: unless-stopped
+
+  order-api:
+    build:
+      context: .
+      dockerfile: src/OrderApi/Dockerfile
+    container_name: order-api
+    environment:
+      ASPNETCORE_URLS: http://+:8080
+      ConnectionStrings__DefaultConnection: Host=postgres;Port=5432;Database=${POSTGRES_DB:-order_system};Username=${POSTGRES_USER:-order_user};Password=${POSTGRES_PASSWORD:-order_password_123}
+      RabbitMq__HostName: rabbitmq
+      RabbitMq__Port: 5672
+      RabbitMq__UserName: ${RABBITMQ_USER:-order_mq}
+      RabbitMq__Password: ${RABBITMQ_PASSWORD:-order_mq_password_123}
+      Messaging__PublishTimeoutSeconds: 3
+      Messaging__OutboxPollSeconds: 2
+    ports:
+      - "${ORDER_API_PORT:-5001}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - order-network
+    restart: unless-stopped
+
+  order-worker:
+    build:
+      context: .
+      dockerfile: src/OrderWorker/Dockerfile
+    container_name: order-worker
+    environment:
+      ConnectionStrings__DefaultConnection: Host=postgres;Port=5432;Database=${POSTGRES_DB:-order_system};Username=${POSTGRES_USER:-order_user};Password=${POSTGRES_PASSWORD:-order_password_123}
+      RabbitMq__HostName: rabbitmq
+      RabbitMq__Port: 5672
+      RabbitMq__UserName: ${RABBITMQ_USER:-order_mq}
+      RabbitMq__Password: ${RABBITMQ_PASSWORD:-order_mq_password_123}
+      Worker__PrefetchCount: 1
+      Worker__ProcessingDelayMs: ${WORKER_PROCESSING_DELAY_MS:-2500}
+      Worker__MaxItemQuantity: ${WORKER_MAX_ITEM_QUANTITY:-100}
+      Messaging__OutboxPollSeconds: 2
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - order-network
+    restart: unless-stopped
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: src/NotificationService/Dockerfile
+    container_name: order-notification-service
+    environment:
+      ASPNETCORE_URLS: http://+:8080
+      RabbitMq__HostName: rabbitmq
+      RabbitMq__Port: 5672
+      RabbitMq__UserName: ${RABBITMQ_USER:-order_mq}
+      RabbitMq__Password: ${RABBITMQ_PASSWORD:-order_mq_password_123}
+    ports:
+      - "${NOTIFICATION_SERVICE_PORT:-5002}:8080"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - order-network
+    restart: unless-stopped
+
+  order-web:
+    build:
+      context: .
+      dockerfile: src/OrderWebClient/Dockerfile
+    container_name: order-web-client
+    environment:
+      ASPNETCORE_URLS: http://+:8080
+      OrderApi__BaseUrl: http://order-api:8080
+      PublicConfig__NotificationHubUrl: ${PUBLIC_NOTIFICATION_HUB_URL:-http://localhost:5002/hubs/orders}
+    ports:
+      - "${ORDER_WEB_PORT:-5000}:8080"
+    depends_on:
+      - order-api
+      - notification-service
+    networks:
+      - order-network
+    restart: unless-stopped
+
+networks:
+  order-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  rabbitmq_data:
