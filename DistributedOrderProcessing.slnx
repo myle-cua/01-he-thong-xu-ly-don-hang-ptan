@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="src/OrderSystem.Contracts/OrderSystem.Contracts.csproj" />
+  <Project Path="src/OrderSystem.OrderApi/OrderSystem.OrderApi.csproj" />
+  <Project Path="src/OrderSystem.OrderWorker/OrderSystem.OrderWorker.csproj" />
+  <Project Path="src/OrderSystem.NotificationService/OrderSystem.NotificationService.csproj" />
+  <Project Path="src/OrderSystem.ClientDemo/OrderSystem.ClientDemo.csproj" />
+</Solution>
