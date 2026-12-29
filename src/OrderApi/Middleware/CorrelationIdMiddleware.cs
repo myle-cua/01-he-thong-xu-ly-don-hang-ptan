@@ -5,6 +5,7 @@ namespace OrderApi.Middleware;
 public sealed class CorrelationIdMiddleware
 {
     public const string HeaderName = "X-Correlation-Id";
+    public const int MaxCorrelationIdLength = 64;
 
     private readonly RequestDelegate _next;
     private readonly ILogger<CorrelationIdMiddleware> _logger;
@@ -17,10 +18,7 @@ public sealed class CorrelationIdMiddleware
 
     public async Task InvokeAsync(HttpContext context)
     {
-        var correlationId = context.Request.Headers.TryGetValue(HeaderName, out var values)
-                            && !string.IsNullOrWhiteSpace(values.FirstOrDefault())
-            ? values.First()!.Trim()
-            : Guid.NewGuid().ToString("N")[..12];
+        var correlationId = ResolveCorrelationId(context);
 
         context.Items[OrderEndpoints.CorrelationIdItemKey] = correlationId;
         context.Response.OnStarting(() =>
@@ -33,5 +31,21 @@ public sealed class CorrelationIdMiddleware
         {
             await _next(context);
         }
+    }
+
+    public static string ResolveCorrelationId(HttpContext context)
+    {
+        if (context.Request.Headers.TryGetValue(HeaderName, out var values))
+        {
+            var raw = values.FirstOrDefault()?.Trim();
+            if (!string.IsNullOrWhiteSpace(raw))
+            {
+                return raw.Length <= MaxCorrelationIdLength
+                    ? raw
+                    : raw[..MaxCorrelationIdLength];
+            }
+        }
+
+        return Guid.NewGuid().ToString("N")[..12];
     }
 }

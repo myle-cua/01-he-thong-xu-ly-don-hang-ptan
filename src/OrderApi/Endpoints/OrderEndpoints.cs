@@ -1,3 +1,4 @@
+using System.Net.Mail;
 using Microsoft.EntityFrameworkCore;
 using OrderContracts.Contracts;
 using OrderContracts.Messaging;
@@ -9,6 +10,10 @@ public static class OrderEndpoints
 {
     public const string CorrelationIdItemKey = "CorrelationId";
     public const string OutboxSourceService = "OrderApi";
+    public const int MaxCustomerNameLength = 150;
+    public const int MaxCustomerEmailLength = 200;
+    public const int MaxNotesLength = 500;
+    public const int MaxProductNameLength = 200;
 
     public static IEndpointRouteBuilder MapOrderEndpoints(this IEndpointRouteBuilder app)
     {
@@ -263,6 +268,33 @@ public static class OrderEndpoints
             return "CustomerName is required.";
         }
 
+        if (request.CustomerName.Trim().Length > MaxCustomerNameLength)
+        {
+            return $"CustomerName cannot exceed {MaxCustomerNameLength} characters.";
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.CustomerEmail))
+        {
+            var trimmedEmail = request.CustomerEmail.Trim();
+            if (trimmedEmail.Length > MaxCustomerEmailLength)
+            {
+                return $"CustomerEmail cannot exceed {MaxCustomerEmailLength} characters.";
+            }
+
+            if (trimmedEmail.Any(char.IsWhiteSpace)
+                || !MailAddress.TryCreate(trimmedEmail, out var parsedEmail)
+                || !string.Equals(parsedEmail.Address, trimmedEmail, StringComparison.Ordinal)
+                || !parsedEmail.Host.Contains('.'))
+            {
+                return "CustomerEmail must be a valid email address.";
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.Notes) && request.Notes.Trim().Length > MaxNotesLength)
+        {
+            return $"Notes cannot exceed {MaxNotesLength} characters.";
+        }
+
         if (request.Items is null || request.Items.Count == 0)
         {
             return "Order must contain at least one item.";
@@ -274,6 +306,11 @@ public static class OrderEndpoints
             if (string.IsNullOrWhiteSpace(item.ProductName))
             {
                 return $"Items[{i}].ProductName is required.";
+            }
+
+            if (item.ProductName.Trim().Length > MaxProductNameLength)
+            {
+                return $"Items[{i}].ProductName cannot exceed {MaxProductNameLength} characters.";
             }
 
             if (item.Quantity <= 0)
