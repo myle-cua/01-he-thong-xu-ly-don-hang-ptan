@@ -256,6 +256,282 @@ public sealed class OrderEndpointsTests
         var missingResult = await OrderEndpoints.GetOrderByIdAsync("ORD-MISSING", db, CancellationToken.None);
         await missingResult.ExecuteAsync(missingCtx);
         Assert.Equal(StatusCodes.Status404NotFound, missingCtx.Response.StatusCode);
+
+        // Invalid status -> 400
+        var invalidStatusCtx = CreateHttpContext();
+        var invalidStatusResult = await OrderEndpoints.GetOrdersAsync("Shipped", null, 50, db, CancellationToken.None);
+        await invalidStatusResult.ExecuteAsync(invalidStatusCtx);
+        Assert.Equal(StatusCodes.Status400BadRequest, invalidStatusCtx.Response.StatusCode);
+
+        // Search by customer name (case-insensitive)
+        var searchCtx = CreateHttpContext();
+        var searchResult = await OrderEndpoints.GetOrdersAsync(null, "lan", 50, db, CancellationToken.None);
+        await searchResult.ExecuteAsync(searchCtx);
+        Assert.Equal(StatusCodes.Status200OK, searchCtx.Response.StatusCode);
+        var searched = await ReadResponseAsync<List<OrderDto>>(searchCtx);
+        Assert.NotNull(searched);
+        Assert.Single(searched!);
+        Assert.Equal(id1, searched[0].Id);
+    }
+
+    [Theory]
+    [InlineData("not-an-email")]
+    [InlineData("user@localhost")]
+    [InlineData("bad email@example.com")]
+    public async Task CreateOrder_InvalidEmail_ReturnsBadRequest(string invalidEmail)
+    {
+        await using var db = CreateInMemoryDb($"email-{Guid.NewGuid():N}");
+        var fakeRabbit = new FakeRabbitMqConnectionManager(shouldFail: false);
+        var dispatcher = new OrderOutboxDispatcher(db, fakeRabbit, NullLogger<OrderOutboxDispatcher>.Instance);
+        var httpContext = CreateHttpContext();
+
+        var request = new CreateOrderRequest(
+            CustomerName: "Nguyễn Văn A",
+            CustomerEmail: invalidEmail,
+            Items: [new CreateOrderItemRequest("Sản phẩm A", 1, 100000m)]);
+
+        var result = await OrderEndpoints.CreateOrderAsync(
+            request,
+            db,
+            dispatcher,
+            CreateTestConfiguration(),
+            httpContext,
+            NullLoggerFactory.Instance,
+            CancellationToken.None);
+
+        await result.ExecuteAsync(httpContext);
+        Assert.Equal(StatusCodes.Status400BadRequest, httpContext.Response.StatusCode);
+        Assert.Empty(db.Orders);
+    }
+
+    [Fact]
+    public async Task CreateOrder_ExceedingFieldLengthLimits_ReturnsBadRequest()
+    {
+        await using var db = CreateInMemoryDb(nameof(CreateOrder_ExceedingFieldLengthLimits_ReturnsBadRequest));
+        var fakeRabbit = new FakeRabbitMqConnectionManager(shouldFail: false);
+        var dispatcher = new OrderOutboxDispatcher(db, fakeRabbit, NullLogger<OrderOutboxDispatcher>.Instance);
+
+        var oversizedRequests = new[]
+        {
+            new CreateOrderRequest(
+                new string('A', OrderEndpoints.MaxCustomerNameLength + 1),
+                null,
+                [new CreateOrderItemRequest("Item", 1, 100m)]),
+            new CreateOrderRequest(
+                "Valid Customer",
+                $"{new string('e', OrderEndpoints.MaxCustomerEmailLength)}@example.com",
+                [new CreateOrderItemRequest("Item", 1, 100m)]),
+            new CreateOrderRequest(
+                "Valid Customer",
+                "valid@example.com",
+                [new CreateOrderItemRequest("Item", 1, 100m)],
+                Notes: new string('N', OrderEndpoints.MaxNotesLength + 1)),
+            new CreateOrderRequest(
+                "Valid Customer",
+                "valid@example.com",
+                [new CreateOrderItemRequest(new string('P', OrderEndpoints.MaxProductNameLength + 1), 1, 100m)])
+        };
+
+        foreach (var request in oversizedRequests)
+        {
+            var httpContext = CreateHttpContext();
+            var result = await OrderEndpoints.CreateOrderAsync(
+                request,
+                db,
+                dispatcher,
+                CreateTestConfiguration(),
+                httpContext,
+                NullLoggerFactory.Instance,
+                CancellationToken.None);
+
+            await result.ExecuteAsync(httpContext);
+            Assert.Equal(StatusCodes.Status400BadRequest, httpContext.Response.StatusCode);
+        }
+
+        Assert.Empty(db.Orders);
+    }
+
+    [Fact]
+    public async Task GetOrderStats_ReturnsAccurateStatusCountsRevenueAndPendingOutbox()
+    {
+        await using var db = CreateInMemoryDb(nameof(GetOrderStats_ReturnsAccurateStatusCountsRevenueAndPendingOutbox));
+        var now = DateTimeOffset.UtcNow;
+
+        db.Orders.AddRange(
+            new OrderEntity
+            {
+                Id = Guid.NewGuid(),
+                OrderCode = "ORD-STATS-01",
+                CustomerName = "Khách 1",
+                Status = OrderStatuses.Pending,
+                TotalQuantity = 1,
+                TotalAmount = 100000m,
+                CreatedAt = now,
+                UpdatedAt = now,
+                CorrelationId = "c1",
+                DispatchStatus = OrderDispatchStatuses.PendingOutboxRetry
+            },
+            new OrderEntity
+            {
+                Id = Guid.NewGuid(),
+                OrderCode = "ORD-STATS-02",
+                CustomerName = "Khách 2",
+                Status = OrderStatuses.Processing,
+                TotalQuantity = 2,
+                TotalAmount = 250000m,
+                CreatedAt = now,
+                UpdatedAt = now,
+                CorrelationId = "c2",
+                DispatchStatus = OrderDispatchStatuses.Queued
+            },
+            new OrderEntity
+            {
+                Id = Guid.NewGuid(),
+                OrderCode = "ORD-STATS-03",
+                CustomerName = "Khách 3",
+                Status = OrderStatuses.Completed,
+                TotalQuantity = 1,
+                TotalAmount = 1500000m,
+                CreatedAt = now,
+                UpdatedAt = now,
+                CompletedAt = now,
+                CorrelationId = "c3",
+                DispatchStatus = OrderDispatchStatuses.Queued
+            },
+            new OrderEntity
+            {
+                Id = Guid.NewGuid(),
+                OrderCode = "ORD-STATS-04",
+                CustomerName = "Khách 4",
+                Status = OrderStatuses.Completed,
+                TotalQuantity = 3,
+                TotalAmount = 500000m,
+                CreatedAt = now,
+                UpdatedAt = now,
+                CompletedAt = now,
+                CorrelationId = "c4",
+                DispatchStatus = OrderDispatchStatuses.Queued
+            },
+            new OrderEntity
+            {
+                Id = Guid.NewGuid(),
+                OrderCode = "ORD-STATS-05",
+                CustomerName = "Khách 5",
+                Status = OrderStatuses.Failed,
+                TotalQuantity = 1,
+                TotalAmount = 999000m,
+                CreatedAt = now,
+                UpdatedAt = now,
+                CompletedAt = now,
+                CorrelationId = "c5",
+                DispatchStatus = OrderDispatchStatuses.Queued
+            });
+
+        db.OutboxMessages.AddRange(
+            new OutboxMessageEntity
+            {
+                Id = Guid.NewGuid(),
+                OrderId = Guid.NewGuid(),
+                SourceService = OrderEndpoints.OutboxSourceService,
+                Exchange = RabbitMqTopology.OrdersExchange,
+                RoutingKey = RabbitMqTopology.OrderCreatedRoutingKey,
+                MessageId = "m1",
+                CorrelationId = "c1",
+                PayloadJson = "{}",
+                CreatedAt = now,
+                PublishedAt = null
+            },
+            new OutboxMessageEntity
+            {
+                Id = Guid.NewGuid(),
+                OrderId = Guid.NewGuid(),
+                SourceService = OrderEndpoints.OutboxSourceService,
+                Exchange = RabbitMqTopology.OrdersExchange,
+                RoutingKey = RabbitMqTopology.OrderCreatedRoutingKey,
+                MessageId = "m2",
+                CorrelationId = "c2",
+                PayloadJson = "{}",
+                CreatedAt = now,
+                PublishedAt = now
+            },
+            new OutboxMessageEntity
+            {
+                Id = Guid.NewGuid(),
+                OrderId = Guid.NewGuid(),
+                SourceService = "OrderWorker",
+                Exchange = RabbitMqTopology.OrdersExchange,
+                RoutingKey = RabbitMqTopology.OrderStatusChangedRoutingKey,
+                MessageId = "m3",
+                CorrelationId = "c3",
+                PayloadJson = "{}",
+                CreatedAt = now,
+                PublishedAt = null
+            });
+
+        await db.SaveChangesAsync();
+
+        var ctx = CreateHttpContext();
+        var result = await OrderEndpoints.GetOrderStatsAsync(db, CancellationToken.None);
+        await result.ExecuteAsync(ctx);
+
+        Assert.Equal(StatusCodes.Status200OK, ctx.Response.StatusCode);
+        var stats = await ReadResponseAsync<OrderStatsDto>(ctx);
+        Assert.NotNull(stats);
+        Assert.Equal(5, stats!.TotalOrders);
+        Assert.Equal(1, stats.PendingCount);
+        Assert.Equal(1, stats.ProcessingCount);
+        Assert.Equal(2, stats.CompletedCount);
+        Assert.Equal(1, stats.FailedCount);
+        Assert.Equal(2000000m, stats.CompletedRevenue);
+        Assert.Equal(1, stats.PendingOutboxMessages);
+    }
+
+    [Fact]
+    public async Task GetOrderStats_EmptyDatabase_ReturnsZeroes()
+    {
+        await using var db = CreateInMemoryDb(nameof(GetOrderStats_EmptyDatabase_ReturnsZeroes));
+        var ctx = CreateHttpContext();
+
+        var result = await OrderEndpoints.GetOrderStatsAsync(db, CancellationToken.None);
+        await result.ExecuteAsync(ctx);
+
+        Assert.Equal(StatusCodes.Status200OK, ctx.Response.StatusCode);
+        var stats = await ReadResponseAsync<OrderStatsDto>(ctx);
+        Assert.NotNull(stats);
+        Assert.Equal(0, stats!.TotalOrders);
+        Assert.Equal(0m, stats.CompletedRevenue);
+        Assert.Equal(0, stats.PendingOutboxMessages);
+    }
+
+    [Fact]
+    public async Task GetHealth_WhenDatabaseConnected_ReturnsHealthyWithPendingOutboxCount()
+    {
+        await using var db = CreateInMemoryDb(nameof(GetHealth_WhenDatabaseConnected_ReturnsHealthyWithPendingOutboxCount));
+        db.OutboxMessages.Add(new OutboxMessageEntity
+        {
+            Id = Guid.NewGuid(),
+            OrderId = Guid.NewGuid(),
+            SourceService = OrderEndpoints.OutboxSourceService,
+            Exchange = RabbitMqTopology.OrdersExchange,
+            RoutingKey = RabbitMqTopology.OrderCreatedRoutingKey,
+            MessageId = "health-m1",
+            CorrelationId = "c-health",
+            PayloadJson = "{}",
+            CreatedAt = DateTimeOffset.UtcNow,
+            PublishedAt = null
+        });
+        await db.SaveChangesAsync();
+
+        var ctx = CreateHttpContext();
+        var result = await OrderEndpoints.GetHealthAsync(db, CancellationToken.None);
+        await result.ExecuteAsync(ctx);
+
+        Assert.Equal(StatusCodes.Status200OK, ctx.Response.StatusCode);
+        ctx.Response.Body.Seek(0, SeekOrigin.Begin);
+        using var doc = await JsonDocument.ParseAsync(ctx.Response.Body);
+        Assert.Equal("OrderApi", doc.RootElement.GetProperty("service").GetString());
+        Assert.Equal("Healthy", doc.RootElement.GetProperty("status").GetString());
+        Assert.Equal(1, doc.RootElement.GetProperty("pendingOutboxMessages").GetInt32());
     }
 }
 
