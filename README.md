@@ -16,10 +16,11 @@ OrderWebClient (Web App) ──REST──► OrderApi (.NET 10 Minimal API) ─�
 ### Các thành phần chính
 - **`src/OrderContracts`**: Chứa API DTO (`CreateOrderRequest`, `OrderDto`, `OrderStatuses`), Integration Events (`OrderCreatedEvent`, `OrderStatusChangedEvent`), cấu hình topology RabbitMQ (`RabbitMqTopology`) với Exchange `orders.events`, Dead-Letter Exchange `orders.dlx` và `RabbitMqConnectionManager` tự kết nối lại.
 - **`src/OrderData`**: `OrderDbContext` (EF Core + Npgsql PostgreSQL), các entity (`OrderEntity`, `OrderItemEntity`, `OrderStatusHistoryEntity`, `OutboxMessageEntity`), khởi tạo schema an toàn giữa nhiều service đồng thời bằng PostgreSQL advisory lock (`DatabaseExtensions`), và `OrderOutboxDispatcher` / `OutboxRelayBackgroundService`.
-- **`src/OrderApi`**: ASP.NET Core Minimal API (.NET 10) cung cấp `POST /orders`, `GET /orders`, `GET /orders/{id}`, `GET /health`. Lưu đơn hàng trạng thái `Pending`, ghi nhận Outbox trong cùng transaction và đẩy yêu cầu vào RabbitMQ. Hỗ trợ `X-Correlation-Id` xuyên suốt request.
+- **`src/OrderApi`**: ASP.NET Core Minimal API (.NET 10) cung cấp `POST /orders`, `GET /orders`, `GET /orders/stats`, `GET /orders/{id}`, `GET /health`. Lưu đơn hàng trạng thái `Pending`, ghi nhận Outbox trong cùng transaction và đẩy yêu cầu vào RabbitMQ. Hỗ trợ `X-Correlation-Id` xuyên suốt request.
 - **`src/OrderWorker`**: Worker Service lắng nghe queue `order.processing`, xử lý bất đồng bộ theo luồng `Pending -> Processing -> Completed / Failed`, lưu lịch sử chuyển trạng thái và phát sự kiện `order.status.changed` qua Outbox/RabbitMQ. Hỗ trợ idempotency và chuyển message không hợp lệ sang DLQ (`order.processing.dlq`).
 - **`src/NotificationService`**: ASP.NET Core + SignalR Hub (`/hubs/orders`), tiêu thụ sự kiện từ queue `notification.order.status` và đẩy thông báo realtime (`OrderStatusChanged`, `OrderUpdated`) đến các client đang kết nối.
 - **`src/OrderWebClient`**: Web App giao diện trực quan cho phép tạo đơn hàng (nhiều sản phẩm, số lượng, đơn giá, tùy chọn mô phỏng lỗi), tra cứu danh sách/lọc trạng thái, xem chi tiết & timeline trạng thái đơn hàng và theo dõi luồng thông báo SignalR realtime.
+- **`legacy/`**: Lưu trữ phiên bản prototype ban đầu (.NET 9) và bản nháp báo cáo `.docx` để tham khảo; không nằm trong solution chính hay `docker-compose.yml`.
 
 ## 2. API tối thiểu & mở rộng
 
@@ -27,6 +28,7 @@ OrderWebClient (Web App) ──REST──► OrderApi (.NET 10 Minimal API) ─�
 |---|---|---|
 | `POST` | `/orders` | Tạo đơn hàng mới (`Pending`), lưu DB và đưa yêu cầu vào RabbitMQ (`201 Created`) |
 | `GET` | `/orders` | Tra cứu danh sách đơn hàng (hỗ trợ `?status=`, `?customer=`, `?limit=`) |
+| `GET` | `/orders/stats` | Thống kê tổng số đơn theo trạng thái, doanh thu đơn `Completed` và số outbox đang chờ |
 | `GET` | `/orders/{id}` | Tra cứu chi tiết đơn hàng theo `Guid` hoặc `OrderCode`, kèm sản phẩm và lịch sử trạng thái |
 | `GET` | `/health` | Kiểm tra tình trạng service, kết nối PostgreSQL và số lượng message outbox đang chờ |
 
@@ -96,14 +98,18 @@ OrderWebClient (Web App) ──REST──► OrderApi (.NET 10 Minimal API) ─�
    - Nhờ **Transactional Outbox** (`outbox_messages`), `OrderApi` vẫn nhận đơn `POST /orders` và lưu ở trạng thái `Pending` (`dispatchStatus = PendingOutboxRetry`).
    - Khi chạy lại `docker compose start rabbitmq`, `OutboxRelayBackgroundService` tự động gửi bù toàn bộ đơn chưa phát đi để `OrderWorker` xử lý tiếp mà không mất đơn nào.
 
-## 6. Kiểm thử (Unit Tests)
+## 6. Kiểm thử (Unit Tests) & CI
 
 Chạy toàn bộ unit tests:
 ```bash
 dotnet test DistributedOrderSystem.slnx
 ```
 
-## 7. Kiểm tra nhanh API bằng `curl`
+Workflow GitHub Actions tại `.github/workflows/ci.yml` tự động restore, build (Release) và chạy unit tests mỗi khi push hoặc tạo pull request vào nhánh `main`.
+
+## 7. Kiểm tra nhanh API bằng `curl` hoặc `.http`
+
+Bạn có thể chạy trực tiếp các request mẫu trong [`requests/orders.http`](requests/orders.http) (hỗ trợ VS Code REST Client / Visual Studio / Rider) hoặc dùng `curl`:
 
 ```bash
 # 1. Tạo đơn hàng hợp lệ
@@ -122,6 +128,9 @@ curl http://localhost:5001/orders
 # 4. Tra cứu theo trạng thái
 curl "http://localhost:5001/orders?status=Completed"
 
-# 5. Tra cứu chi tiết đơn hàng (thay {id} bằng Guid hoặc OrderCode)
+# 5. Xem thống kê đơn hàng theo trạng thái & doanh thu
+curl http://localhost:5001/orders/stats
+
+# 6. Tra cứu chi tiết đơn hàng (thay {id} bằng Guid hoặc OrderCode)
 curl http://localhost:5001/orders/{id}
 ```

@@ -1,0 +1,63 @@
+@baseUrl = http://localhost:5001
+@orderId = ORD-REPLACE-ME
+
+### Health check
+GET {{baseUrl}}/health
+
+### Order summary statistics
+GET {{baseUrl}}/orders/stats
+
+### Create valid order (Pending -> Processing -> Completed)
+POST {{baseUrl}}/orders
+Content-Type: application/json
+X-Correlation-Id: demo-order-001
+
+{
+  "customerName": "Nguyễn Văn An",
+  "customerEmail": "an.nguyen@example.com",
+  "notes": "Giao giờ hành chính",
+  "simulateFailure": false,
+  "items": [
+    {
+      "productName": "Laptop Dell XPS 13",
+      "quantity": 1,
+      "unitPrice": 28500000
+    },
+    {
+      "productName": "Chuột không dây Logitech",
+      "quantity": 2,
+      "unitPrice": 650000
+    }
+  ]
+}
+
+### Create order simulating failure (Pending -> Processing -> Failed)
+POST {{baseUrl}}/orders
+Content-Type: application/json
+X-Correlation-Id: demo-order-fail-001
+
+{
+  "customerName": "Lê Hoàng Nam",
+  "customerEmail": "nam.le@example.com",
+  "notes": "Kiểm thử nhánh Failed",
+  "simulateFailure": true,
+  "items": [
+    {
+      "productName": "GPU RTX 5090",
+      "quantity": 1,
+      "unitPrice": 45000000
+    }
+  ]
+}
+
+### List all recent orders
+GET {{baseUrl}}/orders?limit=20
+
+### Filter orders by status
+GET {{baseUrl}}/orders?status=Completed&limit=20
+
+### Search orders by customer or order code
+GET {{baseUrl}}/orders?customer=An
+
+### Get order details by Guid or OrderCode
+GET {{baseUrl}}/orders/{{orderId}}
