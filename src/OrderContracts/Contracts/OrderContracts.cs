@@ -80,3 +80,13 @@ public sealed record OrderDto(
     string DispatchStatus,
     IReadOnlyList<OrderItemDto> Items,
     IReadOnlyList<OrderStatusHistoryDto> StatusHistory);
+
+public sealed record OrderStatsDto(
+    int TotalOrders,
+    int PendingCount,
+    int ProcessingCount,
+    int CompletedCount,
+    int FailedCount,
+    decimal CompletedRevenue,
+    int PendingOutboxMessages,
+    DateTimeOffset GeneratedAt);

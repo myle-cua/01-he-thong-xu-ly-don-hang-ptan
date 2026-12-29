@@ -20,6 +20,7 @@ public static class OrderEndpoints
         app.MapGet("/health", GetHealthAsync);
         app.MapPost("/orders", CreateOrderAsync);
         app.MapGet("/orders", GetOrdersAsync);
+        app.MapGet("/orders/stats", GetOrderStatsAsync);
         app.MapGet("/orders/{id}", GetOrderByIdAsync);
 
         return app;
@@ -225,6 +226,47 @@ public static class OrderEndpoints
             .ToListAsync(cancellationToken);
 
         return Results.Ok(entities.Select(OrderMapper.ToOrderDto).ToList());
+    }
+
+    public static async Task<IResult> GetOrderStatsAsync(
+        OrderDbContext db,
+        CancellationToken cancellationToken)
+    {
+        var grouped = await db.Orders
+            .AsNoTracking()
+            .GroupBy(o => o.Status)
+            .Select(g => new { Status = g.Key, Count = g.Count() })
+            .ToListAsync(cancellationToken);
+
+        int CountFor(string status) =>
+            grouped.FirstOrDefault(x => string.Equals(x.Status, status, StringComparison.OrdinalIgnoreCase))?.Count ?? 0;
+
+        var pendingCount = CountFor(OrderStatuses.Pending);
+        var processingCount = CountFor(OrderStatuses.Processing);
+        var completedCount = CountFor(OrderStatuses.Completed);
+        var failedCount = CountFor(OrderStatuses.Failed);
+        var totalOrders = grouped.Sum(x => x.Count);
+
+        var completedRevenue = await db.Orders
+            .AsNoTracking()
+            .Where(o => o.Status == OrderStatuses.Completed)
+            .SumAsync(o => (decimal?)o.TotalAmount, cancellationToken) ?? 0m;
+
+        var pendingOutboxMessages = await db.OutboxMessages
+            .AsNoTracking()
+            .CountAsync(m => m.SourceService == OutboxSourceService && m.PublishedAt == null, cancellationToken);
+
+        var stats = new OrderStatsDto(
+            TotalOrders: totalOrders,
+            PendingCount: pendingCount,
+            ProcessingCount: processingCount,
+            CompletedCount: completedCount,
+            FailedCount: failedCount,
+            CompletedRevenue: completedRevenue,
+            PendingOutboxMessages: pendingOutboxMessages,
+            GeneratedAt: DateTimeOffset.UtcNow);
+
+        return Results.Ok(stats);
     }
 
     public static async Task<IResult> GetOrderByIdAsync(

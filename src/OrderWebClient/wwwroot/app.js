@@ -1,5 +1,6 @@
 const state = {
   orders: [],
+  stats: null,
   selectedOrderId: null,
   selectedOrderDetail: null,
   statusFilter: "",
@@ -124,6 +125,18 @@ async function checkApiHealth() {
   }
 }
 
+async function loadOrderStats() {
+  try {
+    const resp = await fetch("/api/orders/stats");
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    state.stats = await resp.json();
+    renderKpis();
+  } catch {
+    state.stats = null;
+    renderKpis();
+  }
+}
+
 async function loadOrders() {
   try {
     const params = new URLSearchParams();
@@ -160,6 +173,15 @@ async function loadOrderDetail(orderId) {
 }
 
 function renderKpis() {
+  if (state.stats) {
+    els.kpiTotal.textContent = state.stats.totalOrders;
+    els.kpiPending.textContent = state.stats.pendingCount;
+    els.kpiProcessing.textContent = state.stats.processingCount;
+    els.kpiCompleted.textContent = state.stats.completedCount;
+    els.kpiFailed.textContent = state.stats.failedCount;
+    return;
+  }
+
   const counts = { Pending: 0, Processing: 0, Completed: 0, Failed: 0 };
   for (const o of state.orders) {
     if (Object.hasOwn(counts, o.status)) {
@@ -299,10 +321,11 @@ async function handleStatusChanged(evt) {
       existing.completedAt = evt.changedAt;
     }
     renderOrders();
-    renderKpis();
   } else {
     await loadOrders();
   }
+
+  await loadOrderStats();
 
   if (state.selectedOrderId === evt.orderId) {
     await loadOrderDetail(evt.orderId);
@@ -342,7 +365,7 @@ async function initSignalR() {
 
   connection.onreconnected(async () => {
     setPill(els.signalrStatusPill, els.signalrStatusText, "pill-ok", "SignalR: Đã kết nối lại");
-    await loadOrders();
+    await Promise.all([loadOrders(), loadOrderStats()]);
     if (state.selectedOrderId) await loadOrderDetail(state.selectedOrderId);
   });
 
@@ -372,7 +395,7 @@ function scheduleManualReconnect(connection) {
     if (connection.state === signalR.HubConnectionState.Disconnected) {
       await startSignalR(connection);
       if (connection.state === signalR.HubConnectionState.Connected) {
-        await loadOrders();
+        await Promise.all([loadOrders(), loadOrderStats()]);
         if (state.selectedOrderId) await loadOrderDetail(state.selectedOrderId);
       }
     }
@@ -435,7 +458,7 @@ els.createOrderForm.addEventListener("submit", async (e) => {
     }
 
     setFeedback(`Đã tạo đơn ${data.orderCode} (${data.status}) - ${data.dispatchStatus}.`);
-    await loadOrders();
+    await Promise.all([loadOrders(), loadOrderStats()]);
     await loadOrderDetail(data.id);
   } catch (err) {
     setFeedback(`Không thể kết nối Order API: ${err.message}`, true);
@@ -460,7 +483,10 @@ els.searchInput.addEventListener("input", () => {
   searchDebounce = setTimeout(loadOrders, 250);
 });
 
-els.refreshOrdersBtn.addEventListener("click", loadOrders);
+els.refreshOrdersBtn.addEventListener("click", () => {
+  loadOrders();
+  loadOrderStats();
+});
 els.reloadDetailBtn.addEventListener("click", () => {
   if (state.selectedOrderId) loadOrderDetail(state.selectedOrderId);
 });
@@ -477,4 +503,5 @@ resetItems([
 checkApiHealth();
 setInterval(checkApiHealth, 10000);
 loadOrders();
+loadOrderStats();
 initSignalR();
