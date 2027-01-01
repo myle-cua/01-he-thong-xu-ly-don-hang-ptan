@@ -20,6 +20,7 @@ const els = {
   kpiProcessing: document.getElementById("kpiProcessing"),
   kpiCompleted: document.getElementById("kpiCompleted"),
   kpiFailed: document.getElementById("kpiFailed"),
+  kpiRevenue: document.getElementById("kpiRevenue"),
   createOrderForm: document.getElementById("createOrderForm"),
   customerName: document.getElementById("customerName"),
   customerEmail: document.getElementById("customerEmail"),
@@ -179,13 +180,18 @@ function renderKpis() {
     els.kpiProcessing.textContent = state.stats.processingCount;
     els.kpiCompleted.textContent = state.stats.completedCount;
     els.kpiFailed.textContent = state.stats.failedCount;
+    els.kpiRevenue.textContent = formatMoney(state.stats.completedRevenue);
     return;
   }
 
   const counts = { Pending: 0, Processing: 0, Completed: 0, Failed: 0 };
+  let completedRevenue = 0;
   for (const o of state.orders) {
     if (Object.hasOwn(counts, o.status)) {
       counts[o.status]++;
+    }
+    if (o.status === "Completed") {
+      completedRevenue += Number(o.totalAmount || 0);
     }
   }
   els.kpiTotal.textContent = state.orders.length;
@@ -193,6 +199,7 @@ function renderKpis() {
   els.kpiProcessing.textContent = counts.Processing;
   els.kpiCompleted.textContent = counts.Completed;
   els.kpiFailed.textContent = counts.Failed;
+  els.kpiRevenue.textContent = formatMoney(completedRevenue);
 }
 
 function renderOrders() {
@@ -233,6 +240,28 @@ function renderOrders() {
   });
 }
 
+async function retryOrder(orderId, triggerBtn) {
+  if (triggerBtn) triggerBtn.disabled = true;
+  try {
+    const resp = await fetch(`/api/orders/${encodeURIComponent(orderId)}/retry`, {
+      method: "POST"
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      showToast("Không thể thử lại đơn hàng", data.error || `HTTP ${resp.status}`, "failed");
+      return;
+    }
+
+    showToast(`${data.orderCode}: Đã gửi xử lý lại`, `Trạng thái mới: ${data.status} (${data.dispatchStatus})`, "processing");
+    await Promise.all([loadOrders(), loadOrderStats()]);
+    await loadOrderDetail(data.id);
+  } catch (err) {
+    showToast("Lỗi kết nối khi thử lại đơn hàng", err.message, "failed");
+  } finally {
+    if (triggerBtn) triggerBtn.disabled = false;
+  }
+}
+
 function renderOrderDetail() {
   const o = state.selectedOrderDetail;
   if (!o) {
@@ -257,8 +286,15 @@ function renderOrderDetail() {
     </div>
   `).join("");
 
-  const failureBlock = o.failureReason
-    ? `<div class="failure-box"><strong>Lý do thất bại:</strong> ${escapeHtml(o.failureReason)}</div>`
+  const canRetry = o.status === "Failed";
+  const failureBlock = o.failureReason || canRetry
+    ? `<div class="failure-box">
+        ${o.failureReason ? `<div><strong>Lý do thất bại:</strong> ${escapeHtml(o.failureReason)}</div>` : ""}
+        ${canRetry ? `<div class="retry-actions">
+          <span class="sub-meta" style="color:#fca5a5;">Đưa đơn hàng trở lại trạng thái Pending và gửi lại vào hàng đợi RabbitMQ.</span>
+          <button type="button" id="retryOrderBtn" class="btn btn-warning btn-sm">Thử lại xử lý (Retry)</button>
+        </div>` : ""}
+      </div>`
     : "";
 
   els.orderDetailContainer.innerHTML = `
@@ -287,6 +323,11 @@ function renderOrderDetail() {
       <div class="timeline">${historyHtml}</div>
     </div>
   `;
+
+  const retryBtn = document.getElementById("retryOrderBtn");
+  if (retryBtn) {
+    retryBtn.addEventListener("click", () => retryOrder(o.id, retryBtn));
+  }
 }
 
 function renderSignalrFeed() {

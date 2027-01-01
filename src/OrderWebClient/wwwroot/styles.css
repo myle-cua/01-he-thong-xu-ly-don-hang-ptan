@@ -133,7 +133,7 @@ body {
 
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 12px;
 }
 
@@ -159,10 +159,17 @@ body {
   font-weight: 700;
 }
 
+.kpi-value-money {
+  font-size: 20px;
+  line-height: 1.3;
+  word-break: break-word;
+}
+
 .kpi-pending { border-left: 3px solid var(--pending); }
 .kpi-processing { border-left: 3px solid var(--processing); }
 .kpi-completed { border-left: 3px solid var(--completed); }
 .kpi-failed { border-left: 3px solid var(--failed); }
+.kpi-revenue { border-left: 3px solid #6366f1; }
 
 .main-grid {
   display: grid;
@@ -340,6 +347,16 @@ code {
 .btn-ghost:hover:not(:disabled) {
   color: var(--text);
   border-color: var(--muted);
+}
+
+.btn-warning {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fcd34d;
+}
+
+.btn-warning:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.28);
 }
 
 .btn-danger-icon {
@@ -544,6 +561,17 @@ code {
   padding: 10px 12px;
   color: #fca5a5;
   font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.retry-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .detail-section-title {
