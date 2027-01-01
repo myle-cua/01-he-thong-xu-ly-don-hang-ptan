@@ -22,6 +22,7 @@ public static class OrderEndpoints
         app.MapGet("/orders", GetOrdersAsync);
         app.MapGet("/orders/stats", GetOrderStatsAsync);
         app.MapGet("/orders/{id}", GetOrderByIdAsync);
+        app.MapPost("/orders/{id}/retry", RetryOrderAsync);
 
         return app;
     }
@@ -274,28 +275,137 @@ public static class OrderEndpoints
         OrderDbContext db,
         CancellationToken cancellationToken)
     {
-        var query = db.Orders
-            .AsNoTracking()
-            .Include(o => o.Items)
-            .Include(o => o.StatusHistory);
-
-        OrderEntity? entity;
-        if (Guid.TryParse(id, out var orderGuid))
-        {
-            entity = await query.FirstOrDefaultAsync(o => o.Id == orderGuid, cancellationToken);
-        }
-        else
-        {
-            var normalizedCode = id.Trim().ToUpperInvariant();
-            entity = await query.FirstOrDefaultAsync(o => o.OrderCode == normalizedCode, cancellationToken);
-        }
-
+        var entity = await FindOrderAsync(id, db, asNoTracking: true, cancellationToken);
         if (entity is null)
         {
             return Results.NotFound(new { error = $"Order '{id}' was not found." });
         }
 
         return Results.Ok(OrderMapper.ToOrderDto(entity));
+    }
+
+    public static async Task<IResult> RetryOrderAsync(
+        string id,
+        OrderDbContext db,
+        IOrderOutboxDispatcher outboxDispatcher,
+        IConfiguration configuration,
+        HttpContext httpContext,
+        ILoggerFactory loggerFactory,
+        CancellationToken cancellationToken)
+    {
+        var logger = loggerFactory.CreateLogger("OrderApi.Endpoints");
+        var correlationId = GetCorrelationId(httpContext);
+
+        var orderEntity = await FindOrderAsync(id, db, asNoTracking: false, cancellationToken);
+        if (orderEntity is null)
+        {
+            return Results.NotFound(new { error = $"Order '{id}' was not found." });
+        }
+
+        if (!string.Equals(orderEntity.Status, OrderStatuses.Failed, StringComparison.OrdinalIgnoreCase))
+        {
+            return Results.Conflict(new
+            {
+                error = $"Only orders in '{OrderStatuses.Failed}' status can be retried. Current status: '{orderEntity.Status}'."
+            });
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var previousStatus = orderEntity.Status;
+
+        orderEntity.Status = OrderStatuses.Pending;
+        orderEntity.FailureReason = null;
+        orderEntity.CompletedAt = null;
+        orderEntity.SimulateFailure = false;
+        orderEntity.UpdatedAt = now;
+        orderEntity.CorrelationId = correlationId;
+        orderEntity.DispatchStatus = OrderDispatchStatuses.PendingOutboxRetry;
+
+        var retryHistory = new OrderStatusHistoryEntity
+        {
+            Id = Guid.NewGuid(),
+            OrderId = orderEntity.Id,
+            FromStatus = previousStatus,
+            ToStatus = OrderStatuses.Pending,
+            Reason = "Yêu cầu xử lý lại đơn hàng thất bại và đưa trở lại hàng đợi.",
+            CorrelationId = correlationId,
+            ChangedAt = now
+        };
+
+        db.OrderStatusHistory.Add(retryHistory);
+
+        var orderCreatedEvent = new OrderCreatedEvent(
+            EventId: Guid.NewGuid(),
+            OrderId: orderEntity.Id,
+            OrderCode: orderEntity.OrderCode,
+            CustomerName: orderEntity.CustomerName,
+            TotalQuantity: orderEntity.TotalQuantity,
+            TotalAmount: orderEntity.TotalAmount,
+            SimulateFailure: false,
+            CreatedAt: now,
+            CorrelationId: correlationId);
+
+        var outboxMessage = outboxDispatcher.CreateOutboxMessage(
+            orderId: orderEntity.Id,
+            sourceService: OutboxSourceService,
+            exchange: RabbitMqTopology.OrdersExchange,
+            routingKey: RabbitMqTopology.OrderCreatedRoutingKey,
+            payload: orderCreatedEvent,
+            messageId: $"{orderEntity.Id}:retry:{now.ToUnixTimeMilliseconds()}",
+            correlationId: correlationId);
+
+        db.OutboxMessages.Add(outboxMessage);
+        await db.SaveChangesAsync(cancellationToken);
+
+        var publishTimeoutSeconds = Math.Clamp(configuration.GetValue("Messaging:PublishTimeoutSeconds", 3), 1, 15);
+        var publishedImmediately = await outboxDispatcher.TryDispatchImmediatelyAsync(
+            outboxMessage,
+            orderEntity,
+            TimeSpan.FromSeconds(publishTimeoutSeconds),
+            cancellationToken);
+
+        logger.LogInformation(
+            "Retried failed order {OrderCode} ({OrderId}), dispatchStatus={DispatchStatus} [CorrelationId={CorrelationId}].",
+            orderEntity.OrderCode,
+            orderEntity.Id,
+            orderEntity.DispatchStatus,
+            correlationId);
+
+        if (!publishedImmediately)
+        {
+            logger.LogWarning(
+                "Retried order {OrderCode} ({OrderId}) queued in outbox for retry because RabbitMQ is temporarily unavailable [CorrelationId={CorrelationId}].",
+                orderEntity.OrderCode,
+                orderEntity.Id,
+                correlationId);
+        }
+
+        return Results.Accepted($"/orders/{orderEntity.Id}", OrderMapper.ToOrderDto(orderEntity));
+    }
+
+    private static Task<OrderEntity?> FindOrderAsync(
+        string id,
+        OrderDbContext db,
+        bool asNoTracking,
+        CancellationToken cancellationToken)
+    {
+        IQueryable<OrderEntity> query = db.Orders;
+        if (asNoTracking)
+        {
+            query = query.AsNoTracking();
+        }
+
+        query = query
+            .Include(o => o.Items)
+            .Include(o => o.StatusHistory);
+
+        if (Guid.TryParse(id, out var orderGuid))
+        {
+            return query.FirstOrDefaultAsync(o => o.Id == orderGuid, cancellationToken);
+        }
+
+        var normalizedCode = id.Trim().ToUpperInvariant();
+        return query.FirstOrDefaultAsync(o => o.OrderCode == normalizedCode, cancellationToken);
     }
 
     private static string? ValidateCreateOrderRequest(CreateOrderRequest? request)

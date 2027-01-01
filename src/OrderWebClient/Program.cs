@@ -59,6 +59,9 @@ app.MapGet("/api/orders/stats", (HttpContext ctx, IHttpClientFactory f, Cancella
 app.MapGet("/api/orders/{id}", (string id, HttpContext ctx, IHttpClientFactory f, CancellationToken ct) =>
     ForwardToOrderApiAsync(ctx, f, $"/orders/{Uri.EscapeDataString(id)}", ct));
 
+app.MapPost("/api/orders/{id}/retry", (string id, HttpContext ctx, IHttpClientFactory f, CancellationToken ct) =>
+    ForwardToOrderApiAsync(ctx, f, $"/orders/{Uri.EscapeDataString(id)}/retry", ct));
+
 await app.RunAsync();
 
 static async Task<IResult> ForwardToOrderApiAsync(
