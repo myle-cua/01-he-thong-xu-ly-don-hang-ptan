@@ -533,6 +533,189 @@ public sealed class OrderEndpointsTests
         Assert.Equal("Healthy", doc.RootElement.GetProperty("status").GetString());
         Assert.Equal(1, doc.RootElement.GetProperty("pendingOutboxMessages").GetInt32());
     }
+
+    [Fact]
+    public async Task RetryOrder_FailedOrder_ResetsToPendingClearsFailureAndDispatchesEvent()
+    {
+        await using var db = CreateInMemoryDb(nameof(RetryOrder_FailedOrder_ResetsToPendingClearsFailureAndDispatchesEvent));
+        var now = DateTimeOffset.UtcNow.AddMinutes(-5);
+        var orderId = Guid.NewGuid();
+
+        db.Orders.Add(new OrderEntity
+        {
+            Id = orderId,
+            OrderCode = "ORD-20270101-FAIL01",
+            CustomerName = "Lê Hoàng Nam",
+            Status = OrderStatuses.Failed,
+            FailureReason = "Simulated failure",
+            SimulateFailure = true,
+            TotalQuantity = 1,
+            TotalAmount = 500000m,
+            CreatedAt = now,
+            UpdatedAt = now.AddSeconds(10),
+            CompletedAt = now.AddSeconds(10),
+            CorrelationId = "corr-orig",
+            DispatchStatus = OrderDispatchStatuses.Queued,
+            Items = [new OrderItemEntity { Id = Guid.NewGuid(), OrderId = orderId, ProductName = "Bàn phím cơ", Quantity = 1, UnitPrice = 500000m }],
+            StatusHistory =
+            [
+                new OrderStatusHistoryEntity { Id = Guid.NewGuid(), OrderId = orderId, FromStatus = null, ToStatus = OrderStatuses.Pending, Reason = "Created", CorrelationId = "corr-orig", ChangedAt = now },
+                new OrderStatusHistoryEntity { Id = Guid.NewGuid(), OrderId = orderId, FromStatus = OrderStatuses.Pending, ToStatus = OrderStatuses.Failed, Reason = "Failed", CorrelationId = "corr-orig", ChangedAt = now.AddSeconds(10) }
+            ]
+        });
+        await db.SaveChangesAsync();
+
+        var fakeRabbit = new FakeRabbitMqConnectionManager(shouldFail: false);
+        var dispatcher = new OrderOutboxDispatcher(db, fakeRabbit, NullLogger<OrderOutboxDispatcher>.Instance);
+        var httpContext = CreateHttpContext("corr-retry-01");
+
+        // Verify lookup by OrderCode (case-insensitive)
+        var result = await OrderEndpoints.RetryOrderAsync(
+            "ord-20270101-fail01",
+            db,
+            dispatcher,
+            CreateTestConfiguration(),
+            httpContext,
+            NullLoggerFactory.Instance,
+            CancellationToken.None);
+
+        await result.ExecuteAsync(httpContext);
+
+        Assert.Equal(StatusCodes.Status202Accepted, httpContext.Response.StatusCode);
+        var dto = await ReadResponseAsync<OrderDto>(httpContext);
+        Assert.NotNull(dto);
+        Assert.Equal(OrderStatuses.Pending, dto!.Status);
+        Assert.Null(dto.FailureReason);
+        Assert.Null(dto.CompletedAt);
+        Assert.Equal("corr-retry-01", dto.CorrelationId);
+        Assert.Equal(OrderDispatchStatuses.Queued, dto.DispatchStatus);
+        Assert.Equal(3, dto.StatusHistory.Count);
+        Assert.Equal(OrderStatuses.Failed, dto.StatusHistory[^1].FromStatus);
+        Assert.Equal(OrderStatuses.Pending, dto.StatusHistory[^1].ToStatus);
+
+        var storedOrder = await db.Orders.SingleAsync(o => o.Id == orderId);
+        Assert.False(storedOrder.SimulateFailure);
+
+        Assert.Single(fakeRabbit.PublishedMessages);
+        Assert.Equal(RabbitMqTopology.OrderCreatedRoutingKey, fakeRabbit.PublishedMessages[0].RoutingKey);
+        Assert.Equal("corr-retry-01", fakeRabbit.PublishedMessages[0].CorrelationId);
+    }
+
+    [Fact]
+    public async Task RetryOrder_WhenRabbitMqUnavailable_AcceptsAndDefersToOutbox()
+    {
+        await using var db = CreateInMemoryDb(nameof(RetryOrder_WhenRabbitMqUnavailable_AcceptsAndDefersToOutbox));
+        var now = DateTimeOffset.UtcNow;
+        var orderId = Guid.NewGuid();
+
+        db.Orders.Add(new OrderEntity
+        {
+            Id = orderId,
+            OrderCode = "ORD-20270101-FAIL02",
+            CustomerName = "Trần Minh",
+            Status = OrderStatuses.Failed,
+            FailureReason = "Timeout",
+            TotalQuantity = 1,
+            TotalAmount = 200000m,
+            CreatedAt = now,
+            UpdatedAt = now,
+            CompletedAt = now,
+            CorrelationId = "c-init",
+            DispatchStatus = OrderDispatchStatuses.Queued
+        });
+        await db.SaveChangesAsync();
+
+        var failingRabbit = new FakeRabbitMqConnectionManager(shouldFail: true);
+        var dispatcher = new OrderOutboxDispatcher(db, failingRabbit, NullLogger<OrderOutboxDispatcher>.Instance);
+        var httpContext = CreateHttpContext("corr-retry-outage");
+
+        var result = await OrderEndpoints.RetryOrderAsync(
+            orderId.ToString(),
+            db,
+            dispatcher,
+            CreateTestConfiguration(),
+            httpContext,
+            NullLoggerFactory.Instance,
+            CancellationToken.None);
+
+        await result.ExecuteAsync(httpContext);
+
+        Assert.Equal(StatusCodes.Status202Accepted, httpContext.Response.StatusCode);
+        var dto = await ReadResponseAsync<OrderDto>(httpContext);
+        Assert.NotNull(dto);
+        Assert.Equal(OrderStatuses.Pending, dto!.Status);
+        Assert.Equal(OrderDispatchStatuses.PendingOutboxRetry, dto.DispatchStatus);
+
+        var outbox = await db.OutboxMessages.SingleAsync();
+        Assert.Null(outbox.PublishedAt);
+        Assert.Equal(1, outbox.Attempts);
+    }
+
+    [Theory]
+    [InlineData(OrderStatuses.Pending)]
+    [InlineData(OrderStatuses.Processing)]
+    [InlineData(OrderStatuses.Completed)]
+    public async Task RetryOrder_NonFailedStatus_ReturnsConflict(string currentStatus)
+    {
+        await using var db = CreateInMemoryDb($"retry-conflict-{Guid.NewGuid():N}");
+        var orderId = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+
+        db.Orders.Add(new OrderEntity
+        {
+            Id = orderId,
+            OrderCode = $"ORD-CONFLICT-{orderId.ToString("N")[..6].ToUpperInvariant()}",
+            CustomerName = "Khách Test",
+            Status = currentStatus,
+            TotalQuantity = 1,
+            TotalAmount = 100000m,
+            CreatedAt = now,
+            UpdatedAt = now,
+            CorrelationId = "c-conflict",
+            DispatchStatus = OrderDispatchStatuses.Queued
+        });
+        await db.SaveChangesAsync();
+
+        var fakeRabbit = new FakeRabbitMqConnectionManager(shouldFail: false);
+        var dispatcher = new OrderOutboxDispatcher(db, fakeRabbit, NullLogger<OrderOutboxDispatcher>.Instance);
+        var httpContext = CreateHttpContext();
+
+        var result = await OrderEndpoints.RetryOrderAsync(
+            orderId.ToString(),
+            db,
+            dispatcher,
+            CreateTestConfiguration(),
+            httpContext,
+            NullLoggerFactory.Instance,
+            CancellationToken.None);
+
+        await result.ExecuteAsync(httpContext);
+
+        Assert.Equal(StatusCodes.Status409Conflict, httpContext.Response.StatusCode);
+        Assert.Empty(fakeRabbit.PublishedMessages);
+        Assert.Empty(db.OutboxMessages);
+    }
+
+    [Fact]
+    public async Task RetryOrder_MissingOrder_ReturnsNotFound()
+    {
+        await using var db = CreateInMemoryDb(nameof(RetryOrder_MissingOrder_ReturnsNotFound));
+        var fakeRabbit = new FakeRabbitMqConnectionManager(shouldFail: false);
+        var dispatcher = new OrderOutboxDispatcher(db, fakeRabbit, NullLogger<OrderOutboxDispatcher>.Instance);
+        var httpContext = CreateHttpContext();
+
+        var result = await OrderEndpoints.RetryOrderAsync(
+            "ORD-DOES-NOT-EXIST",
+            db,
+            dispatcher,
+            CreateTestConfiguration(),
+            httpContext,
+            NullLoggerFactory.Instance,
+            CancellationToken.None);
+
+        await result.ExecuteAsync(httpContext);
+        Assert.Equal(StatusCodes.Status404NotFound, httpContext.Response.StatusCode);
+    }
 }
 
 internal sealed class FakeRabbitMqConnectionManager : IRabbitMqConnectionManager

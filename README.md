@@ -16,7 +16,7 @@ OrderWebClient (Web App) ──REST──► OrderApi (.NET 10 Minimal API) ─�
 ### Các thành phần chính
 - **`src/OrderContracts`**: Chứa API DTO (`CreateOrderRequest`, `OrderDto`, `OrderStatuses`), Integration Events (`OrderCreatedEvent`, `OrderStatusChangedEvent`), cấu hình topology RabbitMQ (`RabbitMqTopology`) với Exchange `orders.events`, Dead-Letter Exchange `orders.dlx` và `RabbitMqConnectionManager` tự kết nối lại.
 - **`src/OrderData`**: `OrderDbContext` (EF Core + Npgsql PostgreSQL), các entity (`OrderEntity`, `OrderItemEntity`, `OrderStatusHistoryEntity`, `OutboxMessageEntity`), khởi tạo schema an toàn giữa nhiều service đồng thời bằng PostgreSQL advisory lock (`DatabaseExtensions`), và `OrderOutboxDispatcher` / `OutboxRelayBackgroundService`.
-- **`src/OrderApi`**: ASP.NET Core Minimal API (.NET 10) cung cấp `POST /orders`, `GET /orders`, `GET /orders/stats`, `GET /orders/{id}`, `GET /health`. Lưu đơn hàng trạng thái `Pending`, ghi nhận Outbox trong cùng transaction và đẩy yêu cầu vào RabbitMQ. Hỗ trợ `X-Correlation-Id` xuyên suốt request.
+- **`src/OrderApi`**: ASP.NET Core Minimal API (.NET 10) cung cấp `POST /orders`, `GET /orders`, `GET /orders/stats`, `GET /orders/{id}`, `POST /orders/{id}/retry`, `GET /health`. Lưu đơn hàng trạng thái `Pending`, ghi nhận Outbox trong cùng transaction và đẩy yêu cầu vào RabbitMQ. Hỗ trợ `X-Correlation-Id` xuyên suốt request.
 - **`src/OrderWorker`**: Worker Service lắng nghe queue `order.processing`, xử lý bất đồng bộ theo luồng `Pending -> Processing -> Completed / Failed`, lưu lịch sử chuyển trạng thái và phát sự kiện `order.status.changed` qua Outbox/RabbitMQ. Hỗ trợ idempotency và chuyển message không hợp lệ sang DLQ (`order.processing.dlq`).
 - **`src/NotificationService`**: ASP.NET Core + SignalR Hub (`/hubs/orders`), tiêu thụ sự kiện từ queue `notification.order.status` và đẩy thông báo realtime (`OrderStatusChanged`, `OrderUpdated`) đến các client đang kết nối.
 - **`src/OrderWebClient`**: Web App giao diện trực quan cho phép tạo đơn hàng (nhiều sản phẩm, số lượng, đơn giá, tùy chọn mô phỏng lỗi), tra cứu danh sách/lọc trạng thái, xem chi tiết & timeline trạng thái đơn hàng và theo dõi luồng thông báo SignalR realtime.
@@ -30,6 +30,7 @@ OrderWebClient (Web App) ──REST──► OrderApi (.NET 10 Minimal API) ─�
 | `GET` | `/orders` | Tra cứu danh sách đơn hàng (hỗ trợ `?status=`, `?customer=`, `?limit=`) |
 | `GET` | `/orders/stats` | Thống kê tổng số đơn theo trạng thái, doanh thu đơn `Completed` và số outbox đang chờ |
 | `GET` | `/orders/{id}` | Tra cứu chi tiết đơn hàng theo `Guid` hoặc `OrderCode`, kèm sản phẩm và lịch sử trạng thái |
+| `POST` | `/orders/{id}/retry` | Đưa đơn hàng ở trạng thái `Failed` trở lại `Pending` và phát lại vào RabbitMQ (`202 Accepted`) |
 | `GET` | `/health` | Kiểm tra tình trạng service, kết nối PostgreSQL và số lượng message outbox đang chờ |
 
 ### Quy tắc chuyển trạng thái trong `OrderWorker`
@@ -133,4 +134,7 @@ curl http://localhost:5001/orders/stats
 
 # 6. Tra cứu chi tiết đơn hàng (thay {id} bằng Guid hoặc OrderCode)
 curl http://localhost:5001/orders/{id}
+
+# 7. Thử xử lý lại đơn hàng đang ở trạng thái Failed
+curl -X POST http://localhost:5001/orders/{id}/retry
 ```

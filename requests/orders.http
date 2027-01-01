@@ -61,3 +61,7 @@ GET {{baseUrl}}/orders?customer=An
 
 ### Get order details by Guid or OrderCode
 GET {{baseUrl}}/orders/{{orderId}}
+
+### Retry a failed order (Failed -> Pending -> Processing -> Completed)
+POST {{baseUrl}}/orders/{{orderId}}/retry
+X-Correlation-Id: demo-order-retry-001

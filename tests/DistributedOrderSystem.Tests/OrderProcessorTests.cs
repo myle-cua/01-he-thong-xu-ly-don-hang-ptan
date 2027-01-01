@@ -1,7 +1,11 @@
 using System.Text.Json;
+using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using OrderApi.Endpoints;
 using OrderContracts.Contracts;
 using OrderContracts.Messaging;
 using OrderData;
@@ -219,5 +223,53 @@ public sealed class OrderProcessorTests
 
         Assert.Equal(OrderProcessOutcome.NotFound, outcome);
         Assert.Empty(fakeRabbit.PublishedMessages);
+    }
+
+    [Fact]
+    public async Task ProcessAsync_RetriedFailedOrder_CompletesSuccessfully()
+    {
+        await using var db = CreateInMemoryDb(nameof(ProcessAsync_RetriedFailedOrder_CompletesSuccessfully));
+        var order = await SeedOrderAsync(db, simulateFailure: true, productName: "Màn hình LG 27 inch", quantity: 1);
+        var fakeRabbit = new FakeRabbitMqConnectionManager(shouldFail: false);
+        var processor = CreateProcessor(db, fakeRabbit);
+
+        // First run fails because SimulateFailure = true
+        var firstOutcome = await processor.ProcessAsync(ToCreatedEvent(order));
+        Assert.Equal(OrderProcessOutcome.Failed, firstOutcome);
+
+        // Retry via OrderApi endpoint clears SimulateFailure and resets to Pending
+        var dispatcher = new OrderOutboxDispatcher(db, fakeRabbit, NullLogger<OrderOutboxDispatcher>.Instance);
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Messaging:PublishTimeoutSeconds"] = "2" })
+            .Build();
+        var services = new ServiceCollection().AddLogging().BuildServiceProvider();
+        var httpContext = new DefaultHttpContext { RequestServices = services };
+        httpContext.Response.Body = new MemoryStream();
+        httpContext.Items[OrderEndpoints.CorrelationIdItemKey] = "corr-retry-flow";
+
+        var retryResult = await OrderEndpoints.RetryOrderAsync(
+            order.Id.ToString(),
+            db,
+            dispatcher,
+            config,
+            httpContext,
+            NullLoggerFactory.Instance,
+            CancellationToken.None);
+        await retryResult.ExecuteAsync(httpContext);
+        Assert.Equal(StatusCodes.Status202Accepted, httpContext.Response.StatusCode);
+
+        var retryPublishedEvent = JsonSerializer.Deserialize<OrderCreatedEvent>(
+            fakeRabbit.PublishedMessages[^1].PayloadJson,
+            JsonOptions)!;
+
+        // Second run completes cleanly
+        var secondOutcome = await processor.ProcessAsync(retryPublishedEvent);
+        Assert.Equal(OrderProcessOutcome.Completed, secondOutcome);
+
+        var finalOrder = await db.Orders.Include(o => o.StatusHistory).SingleAsync(o => o.Id == order.Id);
+        Assert.Equal(OrderStatuses.Completed, finalOrder.Status);
+        Assert.Null(finalOrder.FailureReason);
+        Assert.NotNull(finalOrder.CompletedAt);
+        Assert.Equal(6, finalOrder.StatusHistory.Count);
     }
 }
